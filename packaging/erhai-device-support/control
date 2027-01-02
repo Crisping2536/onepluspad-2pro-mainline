@@ -43,6 +43,12 @@ Description: OnePlus Pad 2 Pro (erhai) device support
  consumer-control interface a keyboard; the kernel driver already does the
  same on the pogo-serial link.
  .
+ When paired with a kernel that exposes ble_mac and host_bt_mac on the
+ oneplus-pogo-keyboard serial driver (linux-sm8750#51), erhai-cover-bt
+ provisions the tablet's Bluetooth adapter address to the attached magnetic
+ keyboard cover and pairs/trusts it over BlueZ without powering on the radio
+ behind the user's back. On kernels without those attributes it stays idle.
+ .
  It also disables flash-kernel (/etc/flash-kernel/machine = "none", the tool's
  own documented switch). The distribution's initramfs hooks call it whenever a
  kernel or firmware trigger fires, it has no database entry for this tablet,

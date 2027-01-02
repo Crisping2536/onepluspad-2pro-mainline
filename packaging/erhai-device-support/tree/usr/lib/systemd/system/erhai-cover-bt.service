@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Provision and pair the OnePlus magnetic keyboard cover over Bluetooth
+# Reads Adapter1.Address from BlueZ D-Bus (available even when Powered=false
+# while bluetooth.service is active) and watches serial KOBJ_CHANGE uevents.
+After=bluetooth.service systemd-udevd.service
+PartOf=bluetooth.service
+
+[Service]
+ExecStart=/usr/libexec/erhai-cover-bt
+# CAP_NET_ADMIN + AF_BLUETOOTH are required for kernel HCI_CHANNEL_CONTROL
+# (MGMT_OP_PAIR_DEVICE) direct LE Public pairing without blind discovery.
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+# ProtectSystem=strict leaves /sys writable when ProtectKernelTunables is not
+# enabled, so host_bt_mac provisioning succeeds while the rest of the FS is RO.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_BLUETOOTH
+
+[Install]
+WantedBy=bluetooth.service

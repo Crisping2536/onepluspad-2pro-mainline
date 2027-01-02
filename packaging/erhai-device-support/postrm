@@ -7,6 +7,7 @@ WIFI_UNITS='erhai-wifi-address-generate.service'
 CHASSIS_UNIT=erhai-chassis.service
 IDENTITY_UNIT=erhai-physical-platform.service
 COVER_UNIT=erhai-cover.service
+COVER_BT_UNIT=erhai-cover-bt.service
 
 if command -v dpkg-maintscript-helper >/dev/null 2>&1; then
 	for file in /etc/dconf/profile/gdm \
@@ -77,7 +78,7 @@ esac
 case "$1" in
 remove)
 	if command -v deb-systemd-helper >/dev/null 2>&1; then
-		for unit in $BT_UNITS $WIFI_UNITS $CHASSIS_UNIT $IDENTITY_UNIT $COVER_UNIT tablet-charge-sample.timer tablet-charge-events.service; do
+		for unit in $BT_UNITS $WIFI_UNITS $CHASSIS_UNIT $IDENTITY_UNIT $COVER_UNIT $COVER_BT_UNIT tablet-charge-sample.timer tablet-charge-events.service; do
 			deb-systemd-helper mask "$unit" >/dev/null 2>&1 || true
 		done
 	fi
@@ -96,13 +97,13 @@ purge)
 	if command -v deb-systemd-helper >/dev/null 2>&1; then
 		deb-systemd-helper purge erhai-power-key@.service >/dev/null 2>&1 || true
 		deb-systemd-helper unmask erhai-power-key@.service >/dev/null 2>&1 || true
-		for unit in $BT_UNITS $WIFI_UNITS $CHASSIS_UNIT $IDENTITY_UNIT $COVER_UNIT tablet-charge-sample.timer tablet-charge-events.service; do
+		for unit in $BT_UNITS $WIFI_UNITS $CHASSIS_UNIT $IDENTITY_UNIT $COVER_UNIT $COVER_BT_UNIT tablet-charge-sample.timer tablet-charge-events.service; do
 			deb-systemd-helper purge "$unit" >/dev/null 2>&1 || true
 			deb-systemd-helper unmask "$unit" >/dev/null 2>&1 || true
 		done
 	elif command -v systemctl >/dev/null 2>&1; then
 		# shellcheck disable=SC2086
-		systemctl disable --quiet $BT_UNITS $WIFI_UNITS $CHASSIS_UNIT $IDENTITY_UNIT $COVER_UNIT tablet-charge-sample.timer tablet-charge-events.service || true
+		systemctl disable --quiet $BT_UNITS $WIFI_UNITS $CHASSIS_UNIT $IDENTITY_UNIT $COVER_UNIT $COVER_BT_UNIT tablet-charge-sample.timer tablet-charge-events.service || true
 	fi
 	;;
 esac

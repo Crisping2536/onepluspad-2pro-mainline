@@ -1,0 +1,640 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Provision host Bluetooth MAC and pair the OnePlus magnetic keyboard cover.
+
+When a BLE-capable OnePlus Pad 2 Pro magnetic keyboard cover (KA030) attaches
+over the pogo serial bus, the oneplus-pogo-keyboard driver (linux-sm8750#51)
+exposes its BLE address via sysfs ``ble_mac`` (0400), accepts the tablet's
+Bluetooth adapter address via ``host_bt_mac`` (0200, 0x3a/0x0d), and emits
+KOBJ_CHANGE uevents on attach, detach, swap, MCU restart, and first
+post-resume 0x2f sync confirmation while keeping the serdev node bound.
+
+This daemon reacts to those uevents and BlueZ D-Bus signals without polling:
+  - writes the local BlueZ adapter's BD_ADDR into ``host_bt_mac`` once per
+    attach/swap/restart/post-resume confirmation (even if Bluetooth is off);
+  - when Bluetooth is powered on, initiates direct LE Public pairing via the
+    kernel Bluetooth management socket (HCI_CHANNEL_CONTROL,
+    MGMT_OP_PAIR_DEVICE) — matching the cover's non-discoverable pogo-assisted
+    BLE handshake — and falls back to bounded BlueZ discovery if unavailable,
+    then sets Trusted=True and connects on detach without powering on the
+    radio or fighting manual disconnects;
+  - idles silently when the running kernel lacks ``ble_mac``/``host_bt_mac``
+    or when a battery-less pogo-only cover is attached.
+"""
+import errno
+from pathlib import Path
+import re
+import signal
+import socket
+import struct
+import sys
+
+BLUEZ = 'org.bluez'
+ADAPTER = BLUEZ + '.Adapter1'
+DEVICE = BLUEZ + '.Device1'
+OBJ_MGR = 'org.freedesktop.DBus.ObjectManager'
+PROPS = 'org.freedesktop.DBus.Properties'
+DRIVER_NAME = 'oneplus-pogo-keyboard'
+DRIVER = Path(f'/sys/bus/serial/drivers/{DRIVER_NAME}')
+
+# Bounds pairing/discovery to 45s (leaves headroom after a 30s desktop agent
+# prompt timeout for fallback Pair/Trusted) with 5s control/query and 25s
+# pair/connect D-Bus timeouts so operations never run forever.
+DISCOVERY_TIMEOUT_SEC = 45
+DBUS_SHORT_TIMEOUT_MS = 5000
+DBUS_ACTION_TIMEOUT_MS = 25000
+
+# Linux kernel Bluetooth management socket constants (net/bluetooth/mgmt.h).
+HCI_DEV_NONE = 0xFFFF
+HCI_CHANNEL_CONTROL = 3
+MGMT_OP_PAIR_DEVICE = 0x0019
+MGMT_OP_CANCEL_PAIR_DEVICE = 0x001A
+MGMT_EV_CMD_COMPLETE = 0x0001
+MGMT_EV_CMD_STATUS = 0x0002
+MGMT_STATUS_SUCCESS = 0x00
+MGMT_STATUS_ALREADY_PAIRED = 0x13
+BDADDR_LE_PUBLIC = 0x01
+IO_CAP_NO_INPUT_NO_OUTPUT = 0x03
+
+_MAC_RE = re.compile(r'^[0-9A-F]{2}(:[0-9A-F]{2}){5}$')
+_HCI_RE = re.compile(r'/hci(\d+)$')
+_INVALID_MACS = frozenset({'00:00:00:00:00:00', 'FF:FF:FF:FF:FF:FF'})
+
+
+def is_valid_mac(value):
+    mac = value.strip().upper()
+    return bool(_MAC_RE.fullmatch(mac)) and mac not in _INVALID_MACS
+
+
+def adapter_index_from_path(adapter_path):
+    match = _HCI_RE.search(adapter_path or '')
+    return int(match.group(1)) if match else None
+
+
+def mac_to_le_bytes(mac):
+    return bytes(reversed(bytes.fromhex(mac.strip().replace(':', ''))))
+
+
+def build_mgmt_pair_cmd(hci_index, mac, addr_type=BDADDR_LE_PUBLIC,
+                        io_cap=IO_CAP_NO_INPUT_NO_OUTPUT):
+    return struct.pack(
+        '<HHH6sBB',
+        MGMT_OP_PAIR_DEVICE, hci_index, 8,
+        mac_to_le_bytes(mac), addr_type, io_cap,
+    )
+
+
+def build_mgmt_cancel_pair_cmd(hci_index, mac, addr_type=BDADDR_LE_PUBLIC):
+    return struct.pack(
+        '<HHH6sB',
+        MGMT_OP_CANCEL_PAIR_DEVICE, hci_index, 7,
+        mac_to_le_bytes(mac), addr_type,
+    )
+
+
+def parse_mgmt_pair_reply(data, expected_index):
+    """Parse a raw mgmt event packet for MGMT_OP_PAIR_DEVICE completion.
+
+    Returns the mgmt status byte (int) once pairing finishes or fails
+    immediately, or None for unrelated / non-terminal events.
+    """
+    if len(data) < 6:
+        return None
+    ev_opcode, ev_index, param_len = struct.unpack_from('<HHH', data, 0)
+    if ev_index != expected_index or len(data) < 6 + param_len or param_len < 3:
+        return None
+    if ev_opcode not in (MGMT_EV_CMD_COMPLETE, MGMT_EV_CMD_STATUS):
+        return None
+    cmd_opcode, status = struct.unpack_from('<HB', data, 6)
+    if cmd_opcode != MGMT_OP_PAIR_DEVICE:
+        return None
+    if ev_opcode == MGMT_EV_CMD_STATUS and status == MGMT_STATUS_SUCCESS:
+        return None
+    return status
+
+
+class MgmtPairer:
+    """Non-blocking direct LE Public pairer over HCI_CHANNEL_CONTROL."""
+
+    def __init__(self, glib, glib_unix, socket_factory=None):
+        self.glib = glib
+        self.glib_unix = glib_unix
+        self.socket_factory = socket_factory
+        self.sock = None
+        self.watch_id = 0
+        self.hci_index = None
+        self.mac = ''
+        self.on_complete = None
+
+    @property
+    def active(self):
+        return self.sock is not None
+
+    def _open_socket(self):
+        if self.socket_factory is not None:
+            return self.socket_factory()
+        sock = socket.socket(
+            socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI,
+        )
+        sock.bind((HCI_DEV_NONE, HCI_CHANNEL_CONTROL))
+        sock.setblocking(False)
+        return sock
+
+    def start(self, hci_index, mac, on_complete):
+        self.cancel()
+        if hci_index is None or not is_valid_mac(mac):
+            return False
+        if self.socket_factory is None and self.glib_unix is None:
+            return False
+        try:
+            sock = self._open_socket()
+            sock.send(build_mgmt_pair_cmd(hci_index, mac))
+        except OSError as err:
+            print(
+                f'erhai-cover-bt: mgmt LE pair unavailable (errno={err.errno})',
+                file=sys.stderr,
+                flush=True,
+            )
+            try:
+                sock.close()
+            except Exception:
+                pass
+            return False
+        self.sock = sock
+        self.hci_index = hci_index
+        self.mac = mac
+        self.on_complete = on_complete
+        self.watch_id = self.glib_unix.fd_add_full(
+            self.glib.PRIORITY_DEFAULT, sock.fileno(),
+            self.glib.IOCondition.IN, self._on_readable,
+        )
+        return True
+
+    def _close(self):
+        if self.watch_id:
+            self.glib.source_remove(self.watch_id)
+            self.watch_id = 0
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        self.hci_index = None
+        self.mac = ''
+        self.on_complete = None
+
+    def cancel(self):
+        if self.sock is not None and self.hci_index is not None and self.mac:
+            try:
+                self.sock.send(
+                    build_mgmt_cancel_pair_cmd(self.hci_index, self.mac),
+                )
+            except OSError:
+                pass
+        self._close()
+
+    def _on_readable(self, _fd, _condition):
+        if self.sock is None:
+            return self.glib.SOURCE_REMOVE
+        while True:
+            try:
+                data = self.sock.recv(4096)
+            except BlockingIOError:
+                return self.glib.SOURCE_CONTINUE
+            except OSError as err:
+                cb = self.on_complete
+                self._close()
+                if cb:
+                    cb(-1 if err.errno is None else -err.errno)
+                return self.glib.SOURCE_REMOVE
+            if not data:
+                cb = self.on_complete
+                self._close()
+                if cb:
+                    cb(-1)
+                return self.glib.SOURCE_REMOVE
+            status = parse_mgmt_pair_reply(data, self.hci_index)
+            if status is not None:
+                cb = self.on_complete
+                self._close()
+                if cb:
+                    cb(status)
+                return self.glib.SOURCE_REMOVE
+
+
+def read_cover_sysfs(driver_dir=DRIVER):
+    """Inspect the pogo keyboard sysfs directory.
+
+    Returns ``(state, dev_dir, ble_mac)`` where ``state`` is one of:
+      - ``'absent'``: kernel lacks ``ble_mac`` or driver has no bound device.
+      - ``'attached'``: BLE-capable cover confirmed attached with valid MAC.
+      - ``'empty'``: serdev bound, ``ble_mac`` empty or pogo-only (detached,
+        pogo-only cover, or awaiting post-resume 0x2f sync).
+      - ``'error'``: transient OSError reading ``ble_mac`` (never treated as
+        detach).
+    """
+    if not driver_dir.is_dir():
+        return 'absent', None, ''
+    found_dir = None
+    saw_error = False
+    for path in sorted(driver_dir.glob('*/ble_mac')):
+        found_dir = path.parent
+        try:
+            raw = path.read_text(encoding='ascii').strip().upper()
+        except OSError as err:
+            saw_error = True
+            print(
+                f'erhai-cover-bt: ble_mac read failed (errno={err.errno})',
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
+        if is_valid_mac(raw):
+            return 'attached', path.parent, raw
+    if found_dir is None:
+        return 'absent', None, ''
+    if saw_error:
+        return 'error', found_dir, ''
+    return 'empty', found_dir, ''
+
+
+def provision_host_mac(dev_dir, adapter_mac):
+    """Write the tablet's Bluetooth adapter address to ``host_bt_mac``.
+
+    Returns one of: 'ok', 'retry_later', 'unsupported', 'error'.
+    Never logs raw Bluetooth addresses.
+    """
+    if dev_dir is None or not is_valid_mac(adapter_mac):
+        return 'unsupported'
+    target = dev_dir / 'host_bt_mac'
+    try:
+        target.write_text(f'{adapter_mac.strip().upper()}\n', encoding='ascii')
+        return 'ok'
+    except OSError as err:
+        if err.errno in (errno.ENOENT, errno.ENODEV, errno.EOPNOTSUPP):
+            return 'unsupported'
+        if err.errno == errno.EAGAIN:
+            # Kernel returns -EAGAIN only while sync_confirmed is false after
+            # suspend; the first post-resume 0x2f frame emits KOBJ_CHANGE and
+            # wakes serial_event() to retry without polling.
+            return 'retry_later'
+        print(
+            f'erhai-cover-bt: host_bt_mac write failed (errno={err.errno})',
+            file=sys.stderr,
+            flush=True,
+        )
+        return 'error'
+
+
+def select_adapter(objects):
+    """Pick the primary BlueZ adapter (hci0, else first valid adapter)."""
+    adapters = []
+    for path, ifaces in objects.items():
+        adapter = ifaces.get(ADAPTER)
+        if adapter and is_valid_mac(adapter.get('Address', '')):
+            adapters.append((path, adapter))
+    if not adapters:
+        return None, None
+    for path, adapter in adapters:
+        if path.endswith('/hci0'):
+            return path, adapter
+    adapters.sort(key=lambda item: item[0])
+    return adapters[0]
+
+
+class CoverBluetooth:
+    """Event-driven pogo cover Bluetooth provisioner and BlueZ pair helper."""
+
+    def __init__(self, bus, glib, gio, driver_dir=DRIVER, mgmt_pairer=None):
+        self.bus = bus
+        self.glib = glib
+        self.gio = gio
+        self.driver_dir = driver_dir
+        self.mgmt_pairer = mgmt_pairer
+
+        self.owner = ''
+        self.bound_sysname = ''
+        self.attached_mac = ''
+        self.attached_gen = -1
+        self.target_mac = ''
+        self.want_connect = False
+        self.serial_gen = 0
+        # Deduplicates host_bt_mac writes within a single serial_gen; a new
+        # KOBJ_CHANGE uevent increments serial_gen and allows a fresh attempt.
+        self.provisioned_key = None
+
+        self.discovery = ''
+        self.pairing = ''
+        self.pending = None
+        self.mgmt_tried = False
+        self.mgmt_succeeded = False
+        self.deadline = 0
+        self.refresh_id = 0
+        self.exhausted = False
+
+    def appeared(self, _bus, _name, owner):
+        self.owner = owner
+        self.exhausted = False
+        self.mgmt_tried = False
+        self.mgmt_succeeded = False
+        self.queue()
+
+    def vanished(self, _bus, _name):
+        self.owner = ''
+        self.discovery = ''
+        self.cancel()
+
+    def queue(self):
+        if not self.refresh_id:
+            self.refresh_id = self.glib.idle_add(self.refresh)
+
+    def bluez_event(self, _bus, _sender, _path, _iface, _member, _params):
+        if self.target_mac and not self.exhausted:
+            self.queue()
+        elif self.attached_mac and self.provisioned_key is None:
+            self.queue()
+
+    def is_relevant_serial_event(self, driver, sys_name):
+        if driver == DRIVER_NAME:
+            return True
+        return bool(self.bound_sysname and sys_name == self.bound_sysname)
+
+    def serial_event(self):
+        self.serial_gen += 1
+        self.queue()
+
+    def stop_scan(self):
+        if self.discovery and self.owner:
+            self.bus.call(
+                self.owner, self.discovery, ADAPTER, 'StopDiscovery',
+                None, None, self.gio.DBusCallFlags.NONE,
+                DBUS_SHORT_TIMEOUT_MS, None, None,
+            )
+        self.discovery = ''
+
+    def cancel(self):
+        if self.mgmt_pairer is not None:
+            self.mgmt_pairer.cancel()
+        if self.pairing and self.owner:
+            self.bus.call(
+                self.owner, self.pairing, DEVICE, 'CancelPairing',
+                None, None, self.gio.DBusCallFlags.NONE,
+                DBUS_SHORT_TIMEOUT_MS, None, None,
+            )
+        self.pairing = ''
+        if self.pending:
+            self.pending.cancel()
+            self.pending = None
+        if self.deadline:
+            self.glib.source_remove(self.deadline)
+            self.deadline = 0
+        self.stop_scan()
+
+    def expired(self):
+        self.deadline = 0
+        self.exhausted = True
+        self.cancel()
+        return self.glib.SOURCE_REMOVE
+
+    def _on_mgmt_pair_complete(self, status):
+        if status in (MGMT_STATUS_SUCCESS, MGMT_STATUS_ALREADY_PAIRED):
+            self.mgmt_succeeded = True
+            self.queue()
+            return
+        print(
+            f'erhai-cover-bt: mgmt LE pair failed (status=0x{status & 0xff:02x})',
+            file=sys.stderr,
+            flush=True,
+        )
+        # Fall back to bounded discovery if direct LE pair did not succeed.
+        self.queue()
+
+    def action(self, path, iface, method, args=None):
+        pending = self.gio.Cancellable()
+        self.pending = pending
+        self.pairing = path if method == 'Pair' else ''
+
+        def completed(bus, result):
+            try:
+                bus.call_finish(result)
+            except Exception as err:
+                if self.pending == pending:
+                    self.pairing = ''
+                    self.pending = None
+                    # If another client (e.g. GNOME Settings) already started
+                    # discovery, keep waiting for InterfacesAdded or
+                    # PropertiesChanged (Discovering->False) without calling
+                    # StopDiscovery on someone else's scan.
+                    if method == 'StartDiscovery' and 'InProgress' in str(err):
+                        return
+                    print(
+                        f'erhai-cover-bt: BlueZ {method} failed: {type(err).__name__}',
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    self.exhausted = True
+                    self.cancel()
+                return
+            if self.pending == pending:
+                if method == 'StartDiscovery':
+                    self.discovery = path
+                self.pairing = ''
+                self.pending = None
+                self.queue()
+
+        self.bus.call(
+            self.owner, path, iface, method, args, None,
+            self.gio.DBusCallFlags.NONE, DBUS_ACTION_TIMEOUT_MS,
+            pending, completed,
+        )
+
+    def _update_cover_state(self, state, dev_dir, mac):
+        if dev_dir is not None:
+            self.bound_sysname = dev_dir.name
+        if state == 'error':
+            return
+        if state == 'attached':
+            if mac != self.attached_mac:
+                self.cancel()
+                self.attached_mac = mac
+                self.target_mac = mac
+                self.want_connect = False
+                self.exhausted = False
+                self.mgmt_tried = False
+                self.mgmt_succeeded = False
+                self.provisioned_key = None
+            self.attached_gen = self.serial_gen
+        elif state == 'absent':
+            self.cancel()
+            self.bound_sysname = ''
+            self.attached_mac = ''
+            self.attached_gen = -1
+            self.target_mac = ''
+            self.want_connect = False
+            self.mgmt_tried = False
+            self.mgmt_succeeded = False
+            self.provisioned_key = None
+        elif state == 'empty' and self.attached_mac and self.serial_gen != self.attached_gen:
+            # Kernel keeps the serdev node bound on detach and emits KOBJ_CHANGE
+            # with empty ble_mac. Target the detached BLE cover for bounded
+            # pairing/connection.
+            prev_mac = self.attached_mac
+            self.cancel()
+            self.attached_mac = ''
+            self.attached_gen = -1
+            self.target_mac = prev_mac
+            self.want_connect = True
+            self.exhausted = False
+            self.mgmt_tried = False
+            self.mgmt_succeeded = False
+            self.provisioned_key = None
+
+    def refresh(self):
+        self.refresh_id = 0
+        state, dev_dir, mac = read_cover_sysfs(self.driver_dir)
+        self._update_cover_state(state, dev_dir, mac)
+
+        if not self.owner or state == 'error':
+            return False
+        if not self.attached_mac and not self.target_mac:
+            return False
+
+        try:
+            objects, = self.bus.call_sync(
+                self.owner, '/', OBJ_MGR, 'GetManagedObjects',
+                None, None, self.gio.DBusCallFlags.NONE,
+                DBUS_SHORT_TIMEOUT_MS, None,
+            ).unpack()
+        except Exception as err:
+            print(
+                f'erhai-cover-bt: BlueZ GetManagedObjects failed: {type(err).__name__}',
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+
+        adapter_path, adapter = select_adapter(objects)
+        if not adapter_path:
+            self.cancel()
+            return False
+
+        adapter_mac = adapter.get('Address', '').upper()
+
+        # Provision host_bt_mac once per (cover_mac, adapter_mac, serial_gen),
+        # even when Bluetooth is powered off.
+        if state == 'attached' and dev_dir is not None:
+            prov_key = (self.attached_mac, adapter_mac, self.serial_gen)
+            if self.provisioned_key != prov_key:
+                status = provision_host_mac(dev_dir, adapter_mac)
+                if status in ('ok', 'unsupported', 'error'):
+                    self.provisioned_key = prov_key
+
+        mgmt_active = bool(self.mgmt_pairer and self.mgmt_pairer.active)
+        if not self.target_mac or self.pending or mgmt_active or self.exhausted:
+            return False
+
+        if not adapter.get('Powered'):
+            self.cancel()
+            return False
+
+        # Re-read sysfs before driving BlueZ in case state changed mid-call.
+        cur_state, _, current_mac = read_cover_sysfs(self.driver_dir)
+        if cur_state != state or current_mac != mac:
+            self.queue()
+            return False
+
+        if not self.deadline:
+            self.deadline = self.glib.timeout_add_seconds(
+                DISCOVERY_TIMEOUT_SEC, self.expired,
+            )
+
+        for path, obj in objects.items():
+            device = obj.get(DEVICE, {})
+            if (device.get('Adapter') != adapter_path or
+                    device.get('Address', '').upper() != self.target_mac):
+                continue
+            if not device.get('Paired'):
+                self.action(path, DEVICE, 'Pair')
+            elif not device.get('Trusted'):
+                args = self.glib.Variant(
+                    '(ssv)',
+                    (DEVICE, 'Trusted', self.glib.Variant('b', True)),
+                )
+                self.action(path, PROPS, 'Set', args)
+            elif self.want_connect and not device.get('Connected'):
+                self.action(path, DEVICE, 'Connect')
+            else:
+                self.exhausted = True
+                self.cancel()
+            return False
+
+        # Device is not yet known to BlueZ. Prefer direct LE Public pairing via
+        # HCI_CHANNEL_CONTROL (the KA030 cover does not send General
+        # Discoverable advertisements visible to StartDiscovery while docked).
+        if self.mgmt_pairer is not None and not self.mgmt_tried:
+            self.mgmt_tried = True
+            hci_index = adapter_index_from_path(adapter_path)
+            if self.mgmt_pairer.start(
+                hci_index, self.target_mac, self._on_mgmt_pair_complete,
+            ):
+                return False
+
+        if not self.mgmt_succeeded and not self.discovery:
+            self.action(adapter_path, ADAPTER, 'StartDiscovery')
+        return False
+
+
+def run():
+    from gi.repository import Gio, GLib, GLibUnix
+    import pyudev
+
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    mgmt_pairer = MgmtPairer(GLib, GLibUnix)
+    daemon = CoverBluetooth(bus, GLib, Gio, DRIVER, mgmt_pairer=mgmt_pairer)
+
+    context = pyudev.Context()
+    monitor = pyudev.Monitor.from_netlink(context)
+    monitor.filter_by('serial')
+    monitor.start()
+
+    def on_serial(_fd, _condition):
+        relevant = False
+        while True:
+            dev = monitor.poll(timeout=0)
+            if dev is None:
+                break
+            if daemon.is_relevant_serial_event(dev.driver, dev.sys_name):
+                relevant = True
+        if relevant:
+            daemon.serial_event()
+        return GLib.SOURCE_CONTINUE
+
+    GLibUnix.fd_add_full(
+        GLib.PRIORITY_DEFAULT, monitor.fileno(),
+        GLib.IOCondition.IN, on_serial,
+    )
+    for iface, member in [(OBJ_MGR, 'InterfacesAdded'),
+                          (PROPS, 'PropertiesChanged')]:
+        bus.signal_subscribe(
+            BLUEZ, iface, member, None, None,
+            Gio.DBusSignalFlags.NONE, daemon.bluez_event,
+        )
+    Gio.bus_watch_name_on_connection(
+        bus, BLUEZ, Gio.BusNameWatcherFlags.NONE,
+        daemon.appeared, daemon.vanished,
+    )
+
+    loop = GLib.MainLoop()
+
+    def stop(*_args):
+        daemon.cancel()
+        loop.quit()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    loop.run()
+
+
+if __name__ == '__main__':
+    run()

@@ -8,6 +8,7 @@ WIFI_UNITS='erhai-wifi-address-generate.service'
 CHASSIS_UNIT=erhai-chassis.service
 IDENTITY_UNIT=erhai-physical-platform.service
 COVER_UNIT=erhai-cover.service
+COVER_BT_UNIT=erhai-cover-bt.service
 ASIDE=/var/lib/erhai/switch/pre-deb
 
 if command -v dpkg-maintscript-helper >/dev/null 2>&1; then
@@ -57,13 +58,13 @@ configure)
 	# what puts it on the interface, because that is the only hook ordered
 	# ahead of NetworkManager.
 	if command -v deb-systemd-helper >/dev/null 2>&1; then
-		for unit in $BT_UNITS $WIFI_UNITS $CHASSIS_UNIT $IDENTITY_UNIT $COVER_UNIT tablet-charge-sample.timer tablet-charge-events.service; do
+		for unit in $BT_UNITS $WIFI_UNITS $CHASSIS_UNIT $IDENTITY_UNIT $COVER_UNIT $COVER_BT_UNIT tablet-charge-sample.timer tablet-charge-events.service; do
 			deb-systemd-helper unmask "$unit" >/dev/null 2>&1 || true
 			deb-systemd-helper enable "$unit" >/dev/null 2>&1 || true
 		done
 	elif command -v systemctl >/dev/null 2>&1; then
 		# shellcheck disable=SC2086
-		systemctl enable --quiet $BT_UNITS $WIFI_UNITS $CHASSIS_UNIT $IDENTITY_UNIT $COVER_UNIT tablet-charge-sample.timer tablet-charge-events.service || true
+		systemctl enable --quiet $BT_UNITS $WIFI_UNITS $CHASSIS_UNIT $IDENTITY_UNIT $COVER_UNIT $COVER_BT_UNIT tablet-charge-sample.timer tablet-charge-events.service || true
 	fi
 
 	# The keyboard cover's Esc keymap ships as a hwdb entry, which lives in
@@ -131,6 +132,10 @@ configure)
 		systemctl start $BT_UNITS $WIFI_UNITS $CHASSIS_UNIT tablet-charge-sample.timer tablet-charge-events.service || true
 		# The cover follower holds no state worth keeping across a version.
 		systemctl restart $COVER_UNIT || true
+		# Only restart cover Bluetooth sync when bluetooth.service is already running.
+		if systemctl is-active --quiet bluetooth.service; then
+			systemctl restart $COVER_BT_UNIT || true
+		fi
 
 	fi
 
